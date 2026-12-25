@@ -1,0 +1,267 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-datalog`: Pure-Rattle Bottom-Up `Datalog` Logic Engine with Recursive Horn Clauses & Stratified Negation.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - Symbolic `Term::Const` & `Term::Var`, positive & negated `Literal`s, and multi-body `Rule`s
+//! - Fixpoint bottom-up evaluator supporting recursive transitive closure (e.g. RBAC role hierarchies,
+//!   ownership graphs, and sanctions propagation) with deterministic `BTreeSet` fact storage.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::string::String;
+use std::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Term {
+    Const(String),
+    Var(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Atom {
+    pub pred: String,
+    pub terms: Vec<Term>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Literal {
+    pub negated: bool,
+    pub atom: Atom,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rule {
+    pub head: Atom,
+    pub body: Vec<Literal>,
+}
+
+/// Ground fact tuple `(predicate, [arg0, arg1, ...])`.
+pub type Fact = (String, Vec<String>);
+
+/// Deterministic bottom-up Datalog knowledge base and fixpoint rule engine.
+#[derive(Clone, Debug, Default)]
+pub struct DatalogEngine {
+    facts: BTreeSet<Fact>,
+    rules: Vec<Rule>,
+}
+
+impl DatalogEngine {
+    pub fn new() -> DatalogEngine {
+        DatalogEngine::default()
+    }
+
+    pub fn add_fact(&mut self, pred: &str, args: &[&str]) {
+        self.facts.insert((
+            String::from(pred),
+            args.iter().map(|s| String::from(*s)).collect(),
+        ));
+    }
+
+    pub fn add_rule(&mut self, rule: Rule) {
+        self.rules.push(rule);
+    }
+
+    pub fn contains_fact(&self, pred: &str, args: &[&str]) -> bool {
+        let key: Fact = (
+            String::from(pred),
+            args.iter().map(|s| String::from(*s)).collect(),
+        );
+        self.facts.contains(&key)
+    }
+
+    pub fn query_predicate(&self, pred: &str) -> Vec<Vec<String>> {
+        self.facts
+            .iter()
+            .filter(|(p, _)| p == pred)
+            .map(|(_, args)| args.clone())
+            .collect()
+    }
+
+    fn eval_body(
+        facts: &BTreeSet<Fact>,
+        body: &[Literal],
+        idx: usize,
+        env: &BTreeMap<String, String>,
+        out: &mut Vec<BTreeMap<String, String>>,
+    ) {
+        if idx == body.len() {
+            out.push(env.clone());
+            return;
+        }
+        let lit = &body[idx];
+        if lit.negated {
+            let mut ground_args = Vec::with_capacity(lit.atom.terms.len());
+            for t in &lit.atom.terms {
+                match t {
+                    Term::Const(c) => ground_args.push(c.clone()),
+                    Term::Var(v) => {
+                        let Some(val) = env.get(v) else {
+                            return; // unsafe unbound variable in negation
+                        };
+                        ground_args.push(val.clone());
+                    }
+                }
+            }
+            if !facts.contains(&(lit.atom.pred.clone(), ground_args)) {
+                DatalogEngine::eval_body(facts, body, idx + 1, env, out);
+            }
+            return;
+        }
+        for (p, args) in facts {
+            if p != &lit.atom.pred || args.len() != lit.atom.terms.len() {
+                continue;
+            }
+            let mut next_env = env.clone();
+            let mut matched = true;
+            for (term, val) in lit.atom.terms.iter().zip(args.iter()) {
+                match term {
+                    Term::Const(c) => {
+                        if c != val {
+                            matched = false;
+                            break;
+                        }
+                    }
+                    Term::Var(v) => {
+                        if let Some(bound) = next_env.get(v) {
+                            if bound != val {
+                                matched = false;
+                                break;
+                            }
+                        } else {
+                            next_env.insert(v.clone(), val.clone());
+                        }
+                    }
+                }
+            }
+            if matched {
+                DatalogEngine::eval_body(facts, body, idx + 1, &next_env, out);
+            }
+        }
+    }
+
+    /// Evaluates positive rules to least fixpoint, then rules with negation (2-stratum evaluation).
+    /// Returns the number of newly derived facts.
+    pub fn evaluate(&mut self, max_iterations: usize) -> usize {
+        let initial = self.facts.len();
+        let pos_rules: Vec<Rule> = self
+            .rules
+            .iter()
+            .filter(|r| r.body.iter().all(|l| !l.negated))
+            .cloned()
+            .collect();
+        let neg_rules: Vec<Rule> = self
+            .rules
+            .iter()
+            .filter(|r| r.body.iter().any(|l| l.negated))
+            .cloned()
+            .collect();
+
+        for stratum in [&pos_rules, &neg_rules] {
+            for _ in 0..max_iterations {
+                let mut derived: Vec<Fact> = Vec::new();
+                for rule in stratum {
+                    let mut bindings = Vec::new();
+                    DatalogEngine::eval_body(
+                        &self.facts,
+                        &rule.body,
+                        0,
+                        &BTreeMap::new(),
+                        &mut bindings,
+                    );
+                    for env in bindings {
+                        let mut h_args = Vec::with_capacity(rule.head.terms.len());
+                        let mut ok = true;
+                        for t in &rule.head.terms {
+                            match t {
+                                Term::Const(c) => h_args.push(c.clone()),
+                                Term::Var(v) => {
+                                    if let Some(val) = env.get(v) {
+                                        h_args.push(val.clone());
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if ok {
+                            let fact = (rule.head.pred.clone(), h_args);
+                            if !self.facts.contains(&fact) {
+                                derived.push(fact);
+                            }
+                        }
+                    }
+                }
+                if derived.is_empty() {
+                    break;
+                }
+                for f in derived {
+                    self.facts.insert(f);
+                }
+            }
+        }
+        self.facts.len() - initial
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn datalog_recursive_rbac_closure_and_stratified_sanctions_negation() {
+        let mut db = DatalogEngine::new();
+        db.add_fact("member", &["alice", "desk_mm"]);
+        db.add_fact("member", &["bob", "desk_mm"]);
+        db.add_fact("inherits", &["desk_mm", "spot_trader"]);
+        db.add_fact("inherits", &["spot_trader", "api_caller"]);
+        db.add_fact("sanctioned", &["bob"]);
+
+        // has_role(U, R) :- member(U, R).
+        db.add_rule(Rule {
+            head: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))] },
+            body: vec![Literal {
+                negated: false,
+                atom: Atom { pred: String::from("member"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))] },
+            }],
+        });
+        // has_role(U, R2) :- has_role(U, R1), inherits(R1, R2).
+        db.add_rule(Rule {
+            head: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R2"))] },
+            body: vec![
+                Literal {
+                    negated: false,
+                    atom: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R1"))] },
+                },
+                Literal {
+                    negated: false,
+                    atom: Atom { pred: String::from("inherits"), terms: vec![Term::Var(String::from("R1")), Term::Var(String::from("R2"))] },
+                },
+            ],
+        });
+        // allowed_trade(U) :- has_role(U, "api_caller"), not sanctioned(U).
+        db.add_rule(Rule {
+            head: Atom { pred: String::from("allowed_trade"), terms: vec![Term::Var(String::from("U"))] },
+            body: vec![
+                Literal {
+                    negated: false,
+                    atom: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Const(String::from("api_caller"))] },
+                },
+                Literal {
+                    negated: true,
+                    atom: Atom { pred: String::from("sanctioned"), terms: vec![Term::Var(String::from("U"))] },
+                },
+            ],
+        });
+
+        let derived = db.evaluate(32);
+        assert!(derived >= 7);
+        assert!(db.contains_fact("has_role", &["alice", "api_caller"]));
+        assert!(db.contains_fact("allowed_trade", &["alice"]));
+        assert!(!db.contains_fact("allowed_trade", &["bob"]));
+        assert_eq!(db.query_predicate("allowed_trade"), vec![vec![String::from("alice")]]);
+    }
+}
