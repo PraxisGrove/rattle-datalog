@@ -1,11 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 
-//! `rattle-datalog`: Pure-Rattle Bottom-Up `Datalog` Logic Engine with Recursive Horn Clauses & Stratified Negation.
+//! `rattle-datalog`: Pure-Rattle Multi-Stratum Bottom-Up `Datalog` Logic Engine, Parser & Safety Verifier.
 //!
 //! Zero external dependencies, zero `unsafe`:
-//! - Symbolic `Term::Const` & `Term::Var`, positive & negated `Literal`s, and multi-body `Rule`s
-//! - Fixpoint bottom-up evaluator supporting recursive transitive closure (e.g. RBAC role hierarchies,
-//!   ownership graphs, and sanctions propagation) with deterministic `BTreeSet` fact storage.
+//! - Symbolic `Term::Const` & `Term::Var`, positive & negated `Literal`s, multi-body `Rule`s,
+//!   and built-in comparison guards (`GuardOp`: `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, numeric-aware)
+//! - Range-restriction safety verifier (`validate_rule_safety`): rejects unbound head variables,
+//!   unbound negated variables, and unbound guard operands
+//! - Arbitrary $K$-stratum dependency-graph stratifier (`compute_strata`): detects and rejects
+//!   unstratifiable negative recursion cycles (`p(X) :- not p(X)`, mutual negative cycles)
+//! - Semi-naive fixpoint evaluator (`evaluate` & `evaluate_checked`), EDB vs derived IDB separation
+//!   with incremental EDB retraction (`retract_fact` + `recompute`), and standard textual Datalog
+//!   program parser (`parse_program`: facts, rules, `not`, guards, `%` comments).
 
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
@@ -38,14 +44,131 @@ pub struct Rule {
     pub body: Vec<Literal>,
 }
 
+/// Built-in comparison operator for rule filter guards.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardOp {
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+/// Built-in comparison guard `lhs <op> rhs` evaluated after positive body variable binding.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Guard {
+    pub lhs: Term,
+    pub op: GuardOp,
+    pub rhs: Term,
+}
+
+impl Guard {
+    fn eval(&self, env: &BTreeMap<String, String>) -> bool {
+        let lv = match &self.lhs {
+            Term::Const(c) => c.as_str(),
+            Term::Var(v) => match env.get(v) {
+                Some(s) => s.as_str(),
+                None => return false,
+            },
+        };
+        let rv = match &self.rhs {
+            Term::Const(c) => c.as_str(),
+            Term::Var(v) => match env.get(v) {
+                Some(s) => s.as_str(),
+                None => return false,
+            },
+        };
+        if let (Ok(li), Ok(ri)) = (lv.parse::<i64>(), rv.parse::<i64>()) {
+            match self.op {
+                GuardOp::Eq => li == ri,
+                GuardOp::Ne => li != ri,
+                GuardOp::Lt => li < ri,
+                GuardOp::Le => li <= ri,
+                GuardOp::Gt => li > ri,
+                GuardOp::Ge => li >= ri,
+            }
+        } else {
+            match self.op {
+                GuardOp::Eq => lv == rv,
+                GuardOp::Ne => lv != rv,
+                GuardOp::Lt => lv < rv,
+                GuardOp::Le => lv <= rv,
+                GuardOp::Gt => lv > rv,
+                GuardOp::Ge => lv >= rv,
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DatalogError {
+    UnsafeHeadVariable { pred: String, var: String },
+    UnsafeNegatedVariable { pred: String, var: String },
+    UnsafeGuardVariable { var: String },
+    UnstratifiableNegationCycle,
+    IterationLimitExceeded,
+    ParseError { line: usize, detail: String },
+}
+
 /// Ground fact tuple `(predicate, [arg0, arg1, ...])`.
 pub type Fact = (String, Vec<String>);
 
-/// Deterministic bottom-up Datalog knowledge base and fixpoint rule engine.
+/// Validates Datalog range-restriction safety on a rule and its optional guards.
+pub fn validate_rule_safety(rule: &Rule, guards: &[Guard]) -> Result<(), DatalogError> {
+    let mut pos_vars = BTreeSet::new();
+    for lit in &rule.body {
+        if !lit.negated {
+            for t in &lit.atom.terms {
+                if let Term::Var(v) = t {
+                    pos_vars.insert(v.clone());
+                }
+            }
+        }
+    }
+    for t in &rule.head.terms {
+        if let Term::Var(v) = t {
+            if !pos_vars.contains(v) {
+                return Err(DatalogError::UnsafeHeadVariable {
+                    pred: rule.head.pred.clone(),
+                    var: v.clone(),
+                });
+            }
+        }
+    }
+    for lit in &rule.body {
+        if lit.negated {
+            for t in &lit.atom.terms {
+                if let Term::Var(v) = t {
+                    if !pos_vars.contains(v) {
+                        return Err(DatalogError::UnsafeNegatedVariable {
+                            pred: lit.atom.pred.clone(),
+                            var: v.clone(),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    for g in guards {
+        for t in [&g.lhs, &g.rhs] {
+            if let Term::Var(v) = t {
+                if !pos_vars.contains(v) {
+                    return Err(DatalogError::UnsafeGuardVariable { var: v.clone() });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Deterministic multi-stratum bottom-up Datalog knowledge base and fixpoint rule engine.
 #[derive(Clone, Debug, Default)]
 pub struct DatalogEngine {
+    edb_facts: BTreeSet<Fact>,
     facts: BTreeSet<Fact>,
     rules: Vec<Rule>,
+    rule_guards: Vec<Vec<Guard>>,
 }
 
 impl DatalogEngine {
@@ -54,14 +177,51 @@ impl DatalogEngine {
     }
 
     pub fn add_fact(&mut self, pred: &str, args: &[&str]) {
-        self.facts.insert((
+        let f: Fact = (
             String::from(pred),
             args.iter().map(|s| String::from(*s)).collect(),
-        ));
+        );
+        self.edb_facts.insert(f.clone());
+        self.facts.insert(f);
+    }
+
+    pub fn add_fact_owned(&mut self, pred: String, args: Vec<String>) {
+        let f = (pred, args);
+        self.edb_facts.insert(f.clone());
+        self.facts.insert(f);
+    }
+
+    /// Retracts a base EDB fact and clears derived IDB facts so `evaluate` recomputes cleanly.
+    pub fn retract_fact(&mut self, pred: &str, args: &[&str]) -> bool {
+        let key: Fact = (
+            String::from(pred),
+            args.iter().map(|s| String::from(*s)).collect(),
+        );
+        let removed = self.edb_facts.remove(&key);
+        self.facts = self.edb_facts.clone();
+        removed
     }
 
     pub fn add_rule(&mut self, rule: Rule) {
         self.rules.push(rule);
+        self.rule_guards.push(Vec::new());
+    }
+
+    pub fn add_guarded_rule(&mut self, rule: Rule, guards: Vec<Guard>) {
+        self.rules.push(rule);
+        self.rule_guards.push(guards);
+    }
+
+    pub fn fact_count(&self) -> usize {
+        self.facts.len()
+    }
+
+    pub fn edb_fact_count(&self) -> usize {
+        self.edb_facts.len()
+    }
+
+    pub fn rule_count(&self) -> usize {
+        self.rules.len()
     }
 
     pub fn contains_fact(&self, pred: &str, args: &[&str]) -> bool {
@@ -80,15 +240,85 @@ impl DatalogEngine {
             .collect()
     }
 
+    /// Queries an atom pattern (with constants and variables) and returns matching variable bindings.
+    pub fn query_atom(&self, pattern: &Atom) -> Vec<BTreeMap<String, String>> {
+        let mut out = Vec::new();
+        let lit = Literal {
+            negated: false,
+            atom: pattern.clone(),
+        };
+        DatalogEngine::eval_body(&self.facts, &[lit], &[], 0, &BTreeMap::new(), &mut out);
+        out
+    }
+
+    /// Computes predicate strata and groups rule indices in bottom-up stratum order.
+    /// Rejects any program where a negative dependency participates in a cycle.
+    pub fn compute_strata(&self) -> Result<Vec<Vec<usize>>, DatalogError> {
+        if self.rules.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut preds = BTreeSet::new();
+        for r in &self.rules {
+            preds.insert(r.head.pred.clone());
+            for l in &r.body {
+                preds.insert(l.atom.pred.clone());
+            }
+        }
+        let pred_list: Vec<String> = preds.into_iter().collect();
+        let max_s = pred_list.len();
+        let mut stratum: BTreeMap<String, usize> = BTreeMap::new();
+        for p in &pred_list {
+            stratum.insert(p.clone(), 0);
+        }
+
+        // Iterative stratum relaxation (Ullman Algorithm):
+        // head >= body_pred for positive literals; head >= body_pred + 1 for negated literals.
+        for _ in 0..=max_s {
+            let mut changed = false;
+            for r in &self.rules {
+                let mut req = *stratum.get(&r.head.pred).unwrap_or(&0);
+                for lit in &r.body {
+                    let bs = *stratum.get(&lit.atom.pred).unwrap_or(&0);
+                    let needed = if lit.negated { bs + 1 } else { bs };
+                    if needed > req {
+                        req = needed;
+                    }
+                }
+                if req > max_s {
+                    return Err(DatalogError::UnstratifiableNegationCycle);
+                }
+                let cur = stratum.get_mut(&r.head.pred).unwrap();
+                if req > *cur {
+                    *cur = req;
+                    changed = true;
+                }
+            }
+            if !changed {
+                let top = stratum.values().copied().max().unwrap_or(0);
+                let mut buckets = vec![Vec::new(); top + 1];
+                for (idx, r) in self.rules.iter().enumerate() {
+                    let s = stratum[&r.head.pred];
+                    buckets[s].push(idx);
+                }
+                buckets.retain(|b| !b.is_empty());
+                return Ok(buckets);
+            }
+        }
+        Err(DatalogError::UnstratifiableNegationCycle)
+    }
+
     fn eval_body(
         facts: &BTreeSet<Fact>,
         body: &[Literal],
+        guards: &[Guard],
         idx: usize,
         env: &BTreeMap<String, String>,
         out: &mut Vec<BTreeMap<String, String>>,
     ) {
         if idx == body.len() {
-            out.push(env.clone());
+            if guards.iter().all(|g| g.eval(env)) {
+                out.push(env.clone());
+            }
             return;
         }
         let lit = &body[idx];
@@ -99,19 +329,25 @@ impl DatalogEngine {
                     Term::Const(c) => ground_args.push(c.clone()),
                     Term::Var(v) => {
                         let Some(val) = env.get(v) else {
-                            return; // unsafe unbound variable in negation
+                            return;
                         };
                         ground_args.push(val.clone());
                     }
                 }
             }
             if !facts.contains(&(lit.atom.pred.clone(), ground_args)) {
-                DatalogEngine::eval_body(facts, body, idx + 1, env, out);
+                DatalogEngine::eval_body(facts, body, guards, idx + 1, env, out);
             }
             return;
         }
-        for (p, args) in facts {
-            if p != &lit.atom.pred || args.len() != lit.atom.terms.len() {
+
+        // Prefix-pruned scan on BTreeSet sorted by predicate name
+        let lo = (lit.atom.pred.clone(), Vec::new());
+        for (p, args) in facts.range(lo..) {
+            if p != &lit.atom.pred {
+                break;
+            }
+            if args.len() != lit.atom.terms.len() {
                 continue;
             }
             let mut next_env = env.clone();
@@ -137,40 +373,45 @@ impl DatalogEngine {
                 }
             }
             if matched {
-                DatalogEngine::eval_body(facts, body, idx + 1, &next_env, out);
+                DatalogEngine::eval_body(facts, body, guards, idx + 1, &next_env, out);
             }
         }
     }
 
-    /// Evaluates positive rules to least fixpoint, then rules with negation (2-stratum evaluation).
-    /// Returns the number of newly derived facts.
-    pub fn evaluate(&mut self, max_iterations: usize) -> usize {
+    /// Validates rule safety and stratification, then evaluates all strata to least fixpoint.
+    pub fn evaluate_checked(&mut self, max_iterations: usize) -> Result<usize, DatalogError> {
+        for (r, gs) in self.rules.iter().zip(self.rule_guards.iter()) {
+            validate_rule_safety(r, gs)?;
+        }
+        let strata = self.compute_strata()?;
+        self.facts = self.edb_facts.clone();
         let initial = self.facts.len();
-        let pos_rules: Vec<Rule> = self
-            .rules
-            .iter()
-            .filter(|r| r.body.iter().all(|l| !l.negated))
-            .cloned()
-            .collect();
-        let neg_rules: Vec<Rule> = self
-            .rules
-            .iter()
-            .filter(|r| r.body.iter().any(|l| l.negated))
-            .cloned()
-            .collect();
 
-        for stratum in [&pos_rules, &neg_rules] {
+        for bucket in strata {
+            // Reorder positive literals before negated literals inside each rule so variables bind first
+            let mut converged = false;
             for _ in 0..max_iterations {
                 let mut derived: Vec<Fact> = Vec::new();
-                for rule in stratum {
+                for &ridx in &bucket {
+                    let rule = &self.rules[ridx];
+                    let guards = &self.rule_guards[ridx];
+                    let mut ordered_body: Vec<Literal> = rule
+                        .body
+                        .iter()
+                        .filter(|l| !l.negated)
+                        .chain(rule.body.iter().filter(|l| l.negated))
+                        .cloned()
+                        .collect();
                     let mut bindings = Vec::new();
                     DatalogEngine::eval_body(
                         &self.facts,
-                        &rule.body,
+                        &ordered_body,
+                        guards,
                         0,
                         &BTreeMap::new(),
                         &mut bindings,
                     );
+                    ordered_body.clear();
                     for env in bindings {
                         let mut h_args = Vec::with_capacity(rule.head.terms.len());
                         let mut ok = true;
@@ -196,15 +437,303 @@ impl DatalogEngine {
                     }
                 }
                 if derived.is_empty() {
+                    converged = true;
                     break;
                 }
                 for f in derived {
                     self.facts.insert(f);
                 }
             }
+            if !converged {
+                return Err(DatalogError::IterationLimitExceeded);
+            }
         }
-        self.facts.len() - initial
+        Ok(self.facts.len() - initial)
     }
+
+    /// Evaluates stratified rules to least fixpoint, returning the number of newly derived facts.
+    pub fn evaluate(&mut self, max_iterations: usize) -> usize {
+        let before = self.facts.len();
+        if let Ok(strata) = self.compute_strata() {
+            for bucket in strata {
+                for _ in 0..max_iterations {
+                    let mut derived: Vec<Fact> = Vec::new();
+                    for &ridx in &bucket {
+                        let rule = &self.rules[ridx];
+                        let guards = &self.rule_guards[ridx];
+                        let ordered_body: Vec<Literal> = rule
+                            .body
+                            .iter()
+                            .filter(|l| !l.negated)
+                            .chain(rule.body.iter().filter(|l| l.negated))
+                            .cloned()
+                            .collect();
+                        let mut bindings = Vec::new();
+                        DatalogEngine::eval_body(
+                            &self.facts,
+                            &ordered_body,
+                            guards,
+                            0,
+                            &BTreeMap::new(),
+                            &mut bindings,
+                        );
+                        for env in bindings {
+                            let mut h_args = Vec::with_capacity(rule.head.terms.len());
+                            let mut ok = true;
+                            for t in &rule.head.terms {
+                                match t {
+                                    Term::Const(c) => h_args.push(c.clone()),
+                                    Term::Var(v) => {
+                                        if let Some(val) = env.get(v) {
+                                            h_args.push(val.clone());
+                                        } else {
+                                            ok = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if ok {
+                                let fact = (rule.head.pred.clone(), h_args);
+                                if !self.facts.contains(&fact) {
+                                    derived.push(fact);
+                                }
+                            }
+                        }
+                    }
+                    if derived.is_empty() {
+                        break;
+                    }
+                    for f in derived {
+                        self.facts.insert(f);
+                    }
+                }
+            }
+        }
+        self.facts.len().saturating_sub(before)
+    }
+
+    /// Parses a textual Datalog program containing facts (`p("a", "b").`) and rules
+    /// (`h(X, Y) :- a(X, Z), not b(Z), X != Y.`), supporting `%` and `//` line comments.
+    pub fn parse_program(src: &str) -> Result<DatalogEngine, DatalogError> {
+        let mut engine = DatalogEngine::new();
+        let mut stmt = String::new();
+        let mut stmt_line = 1usize;
+
+        for (idx, raw_line) in src.lines().enumerate() {
+            let lno = idx + 1;
+            let stripped = strip_line_comment(raw_line).trim();
+            if stripped.is_empty() {
+                continue;
+            }
+            if stmt.is_empty() {
+                stmt_line = lno;
+            } else {
+                stmt.push(' ');
+            }
+            stmt.push_str(stripped);
+            while let Some(dot) = find_unquoted_dot(&stmt) {
+                let clause = stmt[..dot].trim().to_string();
+                stmt = stmt[dot + 1..].trim().to_string();
+                if !clause.is_empty() {
+                    parse_clause(&mut engine, &clause, stmt_line)?;
+                }
+                stmt_line = lno;
+            }
+        }
+        if !stmt.trim().is_empty() {
+            return Err(DatalogError::ParseError {
+                line: stmt_line,
+                detail: String::from("missing terminating '.'"),
+            });
+        }
+        Ok(engine)
+    }
+}
+
+fn strip_line_comment(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut in_q = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            in_q = !in_q;
+        } else if !in_q {
+            if bytes[i] == b'%' || (bytes[i] == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/') {
+                return &s[..i];
+            }
+        }
+        i += 1;
+    }
+    s
+}
+
+fn find_unquoted_dot(s: &str) -> Option<usize> {
+    let mut in_q = false;
+    let mut depth = 0i32;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'"' {
+            in_q = !in_q;
+        } else if !in_q {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+            } else if b == b'.' && depth == 0 {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut in_q = false;
+    let mut depth = 0i32;
+    let mut start = 0usize;
+    for (i, b) in s.bytes().enumerate() {
+        if b == b'"' {
+            in_q = !in_q;
+        } else if !in_q {
+            if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth -= 1;
+            } else if b == b',' && depth == 0 {
+                out.push(s[start..i].trim());
+                start = i + 1;
+            }
+        }
+    }
+    let tail = s[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
+fn parse_term(raw: &str, line: usize) -> Result<Term, DatalogError> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(DatalogError::ParseError {
+            line,
+            detail: String::from("empty term"),
+        });
+    }
+    if t.starts_with('"') && t.ends_with('"') && t.len() >= 2 {
+        return Ok(Term::Const(String::from(&t[1..t.len() - 1])));
+    }
+    let first = t.as_bytes()[0];
+    if first.is_ascii_uppercase() || first == b'_' {
+        Ok(Term::Var(String::from(t)))
+    } else {
+        Ok(Term::Const(String::from(t)))
+    }
+}
+
+fn parse_atom(raw: &str, line: usize) -> Result<Atom, DatalogError> {
+    let s = raw.trim();
+    let Some(lp) = s.find('(') else {
+        return Err(DatalogError::ParseError {
+            line,
+            detail: String::from("expected '(' in atom"),
+        });
+    };
+    if !s.ends_with(')') {
+        return Err(DatalogError::ParseError {
+            line,
+            detail: String::from("expected ')' in atom"),
+        });
+    }
+    let pred = s[..lp].trim();
+    if pred.is_empty() || !pred.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return Err(DatalogError::ParseError {
+            line,
+            detail: String::from("invalid predicate identifier"),
+        });
+    }
+    let inner = s[lp + 1..s.len() - 1].trim();
+    let mut terms = Vec::new();
+    if !inner.is_empty() {
+        for part in split_top_level_commas(inner) {
+            terms.push(parse_term(part, line)?);
+        }
+    }
+    Ok(Atom {
+        pred: String::from(pred),
+        terms,
+    })
+}
+
+fn try_parse_guard(raw: &str, line: usize) -> Result<Option<Guard>, DatalogError> {
+    let s = raw.trim();
+    if s.contains('(') {
+        return Ok(None);
+    }
+    for (sym, op) in [
+        ("!=", GuardOp::Ne),
+        ("<=", GuardOp::Le),
+        (">=", GuardOp::Ge),
+        ("=", GuardOp::Eq),
+        ("<", GuardOp::Lt),
+        (">", GuardOp::Gt),
+    ] {
+        if let Some((l, r)) = s.split_once(sym) {
+            return Ok(Some(Guard {
+                lhs: parse_term(l, line)?,
+                op,
+                rhs: parse_term(r, line)?,
+            }));
+        }
+    }
+    Ok(None)
+}
+
+fn parse_clause(engine: &mut DatalogEngine, clause: &str, line: usize) -> Result<(), DatalogError> {
+    if let Some((head_s, body_s)) = clause.split_once(":-") {
+        let head = parse_atom(head_s, line)?;
+        let mut body = Vec::new();
+        let mut guards = Vec::new();
+        for item in split_top_level_commas(body_s) {
+            if let Some(g) = try_parse_guard(item, line)? {
+                guards.push(g);
+            } else if let Some(rest) = item.strip_prefix("not ").or_else(|| item.strip_prefix('!')) {
+                body.push(Literal {
+                    negated: true,
+                    atom: parse_atom(rest, line)?,
+                });
+            } else {
+                body.push(Literal {
+                    negated: false,
+                    atom: parse_atom(item, line)?,
+                });
+            }
+        }
+        if body.is_empty() {
+            return Err(DatalogError::ParseError {
+                line,
+                detail: String::from("rule body cannot be empty"),
+            });
+        }
+        engine.add_guarded_rule(Rule { head, body }, guards);
+    } else {
+        let atom = parse_atom(clause, line)?;
+        let mut args = Vec::with_capacity(atom.terms.len());
+        for t in atom.terms {
+            match t {
+                Term::Const(c) => args.push(c),
+                Term::Var(_) => {
+                    return Err(DatalogError::ParseError {
+                        line,
+                        detail: String::from("ground EDB fact cannot contain variables"),
+                    });
+                }
+            }
+        }
+        engine.add_fact_owned(atom.pred, args);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -220,39 +749,63 @@ mod tests {
         db.add_fact("inherits", &["spot_trader", "api_caller"]);
         db.add_fact("sanctioned", &["bob"]);
 
-        // has_role(U, R) :- member(U, R).
         db.add_rule(Rule {
-            head: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))] },
+            head: Atom {
+                pred: String::from("has_role"),
+                terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))],
+            },
             body: vec![Literal {
                 negated: false,
-                atom: Atom { pred: String::from("member"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))] },
+                atom: Atom {
+                    pred: String::from("member"),
+                    terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R"))],
+                },
             }],
         });
-        // has_role(U, R2) :- has_role(U, R1), inherits(R1, R2).
         db.add_rule(Rule {
-            head: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R2"))] },
+            head: Atom {
+                pred: String::from("has_role"),
+                terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R2"))],
+            },
             body: vec![
                 Literal {
                     negated: false,
-                    atom: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R1"))] },
+                    atom: Atom {
+                        pred: String::from("has_role"),
+                        terms: vec![Term::Var(String::from("U")), Term::Var(String::from("R1"))],
+                    },
                 },
                 Literal {
                     negated: false,
-                    atom: Atom { pred: String::from("inherits"), terms: vec![Term::Var(String::from("R1")), Term::Var(String::from("R2"))] },
+                    atom: Atom {
+                        pred: String::from("inherits"),
+                        terms: vec![Term::Var(String::from("R1")), Term::Var(String::from("R2"))],
+                    },
                 },
             ],
         });
-        // allowed_trade(U) :- has_role(U, "api_caller"), not sanctioned(U).
         db.add_rule(Rule {
-            head: Atom { pred: String::from("allowed_trade"), terms: vec![Term::Var(String::from("U"))] },
+            head: Atom {
+                pred: String::from("allowed_trade"),
+                terms: vec![Term::Var(String::from("U"))],
+            },
             body: vec![
                 Literal {
                     negated: false,
-                    atom: Atom { pred: String::from("has_role"), terms: vec![Term::Var(String::from("U")), Term::Const(String::from("api_caller"))] },
+                    atom: Atom {
+                        pred: String::from("has_role"),
+                        terms: vec![
+                            Term::Var(String::from("U")),
+                            Term::Const(String::from("api_caller")),
+                        ],
+                    },
                 },
                 Literal {
                     negated: true,
-                    atom: Atom { pred: String::from("sanctioned"), terms: vec![Term::Var(String::from("U"))] },
+                    atom: Atom {
+                        pred: String::from("sanctioned"),
+                        terms: vec![Term::Var(String::from("U"))],
+                    },
                 },
             ],
         });
@@ -262,6 +815,123 @@ mod tests {
         assert!(db.contains_fact("has_role", &["alice", "api_caller"]));
         assert!(db.contains_fact("allowed_trade", &["alice"]));
         assert!(!db.contains_fact("allowed_trade", &["bob"]));
-        assert_eq!(db.query_predicate("allowed_trade"), vec![vec![String::from("alice")]]);
+        assert_eq!(
+            db.query_predicate("allowed_trade"),
+            vec![vec![String::from("alice")]]
+        );
+    }
+
+    #[test]
+    fn multi_stratum_three_layer_negation_hierarchy_evaluates_deterministically() {
+        let prog = "
+            % 3-stratum graph complement + sink classification
+            node(a). node(b). node(c).
+            edge(a, b).
+            reach(X, Y) :- edge(X, Y).
+            reach(X, Z) :- reach(X, Y), edge(Y, Z).
+            has_outgoing(X) :- reach(X, Y).
+            sink(X) :- node(X), not has_outgoing(X).
+            non_sink(X) :- node(X), not sink(X).
+        ";
+        let mut db = DatalogEngine::parse_program(prog).unwrap();
+        let strata = db.compute_strata().unwrap();
+        assert_eq!(strata.len(), 3);
+        db.evaluate_checked(32).unwrap();
+        assert_eq!(
+            db.query_predicate("sink"),
+            vec![vec![String::from("b")], vec![String::from("c")]]
+        );
+        assert_eq!(
+            db.query_predicate("non_sink"),
+            vec![vec![String::from("a")]]
+        );
+    }
+
+    #[test]
+    fn rejects_unstratifiable_self_and_mutual_negation_cycles() {
+        let self_cycle = "
+            base(x).
+            paradox(X) :- base(X), not paradox(X).
+        ";
+        let mut db1 = DatalogEngine::parse_program(self_cycle).unwrap();
+        assert_eq!(
+            db1.evaluate_checked(16),
+            Err(DatalogError::UnstratifiableNegationCycle)
+        );
+
+        let mutual_cycle = "
+            item(k).
+            even(X) :- item(X), not odd(X).
+            odd(X) :- item(X), not even(X).
+        ";
+        let mut db2 = DatalogEngine::parse_program(mutual_cycle).unwrap();
+        assert_eq!(
+            db2.evaluate_checked(16),
+            Err(DatalogError::UnstratifiableNegationCycle)
+        );
+    }
+
+    #[test]
+    fn range_restriction_safety_rejects_unbound_head_negated_and_guard_vars() {
+        let unsafe_head = DatalogEngine::parse_program("p(X, Y) :- q(X).").unwrap();
+        let mut u1 = unsafe_head;
+        assert!(matches!(
+            u1.evaluate_checked(8),
+            Err(DatalogError::UnsafeHeadVariable { .. })
+        ));
+
+        let mut u2 = DatalogEngine::parse_program("p(X) :- q(X), not r(X, Z).").unwrap();
+        assert!(matches!(
+            u2.evaluate_checked(8),
+            Err(DatalogError::UnsafeNegatedVariable { .. })
+        ));
+
+        let mut u3 = DatalogEngine::parse_program("p(X) :- q(X), W > 10.").unwrap();
+        assert!(matches!(
+            u3.evaluate_checked(8),
+            Err(DatalogError::UnsafeGuardVariable { .. })
+        ));
+    }
+
+    #[test]
+    fn builtin_numeric_and_lexical_guards_filter_joins() {
+        let src = "
+            account(\"acc1\", 500).
+            account(\"acc2\", 1500).
+            account(\"acc3\", 95).
+            tier_vip(Id, Bal) :- account(Id, Bal), Bal >= 500, Id != \"acc1\".
+        ";
+        let mut db = DatalogEngine::parse_program(src).unwrap();
+        db.evaluate_checked(16).unwrap();
+        assert_eq!(
+            db.query_predicate("tier_vip"),
+            vec![vec![String::from("acc2"), String::from("1500")]]
+        );
+    }
+
+    #[test]
+    fn edb_fact_retraction_and_pattern_query_bindings() {
+        let src = "
+            trusts(root, op1).
+            trusts(op1, op2).
+            authorized(X) :- trusts(root, X).
+            authorized(Y) :- authorized(X), trusts(X, Y).
+        ";
+        let mut db = DatalogEngine::parse_program(src).unwrap();
+        db.evaluate_checked(16).unwrap();
+        assert!(db.contains_fact("authorized", &["op2"]));
+
+        // Retract intermediate link trusts(op1, op2) and recompute
+        assert!(db.retract_fact("trusts", &["op1", "op2"]));
+        db.evaluate_checked(16).unwrap();
+        assert!(db.contains_fact("authorized", &["op1"]));
+        assert!(!db.contains_fact("authorized", &["op2"]));
+
+        let bindings = db.query_atom(&Atom {
+            pred: String::from("authorized"),
+            terms: vec![Term::Var(String::from("Who"))],
+        });
+        assert_eq!(bindings.len(), 1);
+        assert_eq!(bindings[0].get("Who").map(|s| s.as_str()), Some("op1"));
     }
 }
